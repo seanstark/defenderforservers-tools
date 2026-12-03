@@ -327,15 +327,23 @@ try {
             function script:Invoke-Graph {
                 param($Path, $Method, $Body)
                 Assert-Equal $Path '/security/runHuntingQuery'
+                Assert-Equal $Body.Timespan 'P7D'
+                Assert-True ($Body.Query.IndexOf('| project Timestamp') -lt $Body.Query.IndexOf('summarize arg_max'))
                 Assert-True ($Body.Query.IndexOf('summarize arg_max') -lt $Body.Query.IndexOf('where AzureResourceId'))
+                Assert-True ($Body.Query.Contains('AzureVmId, AzureResourceId, PublicIP'))
+                Assert-True ($Body.Query.Contains('| project-away AzureResourceId'))
                 Assert-True ($Body.Query.Contains('take 101'))
+                Assert-Equal ($Body.Query.Contains('or AzureVmId =~')) $script:ExpectVmClause
                 foreach ($field in @('MergedDeviceIds', 'SensorHealthState', 'CloudPlatforms', 'AzureVmId', 'PublicIP',
                     'DeviceManualTags', 'DeviceDynamicTags', 'RegistryDeviceTag', 'MachineGroup')) {
                     Assert-True ($Body.Query.Contains($field))
                 }
                 @{ Content = '{"results":[]}' }
             }
+            $script:ExpectVmClause = $false
             Assert-Equal @(Get-MdeCandidates $id).Count 0
+            $script:ExpectVmClause = $true
+            Assert-Equal @(Get-MdeCandidates $id -VirtualMachineId 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee').Count 0
         }
         Test-Case 'Merge lineage selects the current MDE identity, including transitive predecessors' {
             $old = $candidate.Clone(); $old.DeviceId = 'mde-old'
@@ -2310,6 +2318,31 @@ try {
             Assert-Equal ((Get-TokenClaims).roles[0]) 'AdministrativeUnit.Read.All'
             Assert-Equal $script:TokenResource 'https://graph.microsoft.com'
         }
+        Test-Case 'Only Graph advanced-hunting POST requests use the 120-second HTTP timeout' {
+            function script:Get-AccessToken { 'synthetic-token' }
+            function script:Invoke-WebRequest {
+                param($TimeoutSec)
+                $script:RequestTimeout = $TimeoutSec
+                @{ StatusCode = 200; Headers = @{}; Content = '{"results":[]}' }
+            }
+            foreach ($path in @('/security/runHuntingQuery', 'https://graph.microsoft.com/v1.0/security/runHuntingQuery')) {
+                $null = Invoke-Graph -Path $path -Method POST -Body @{ Query = 'DeviceInfo | take 1'; Timespan = 'P1D' }
+                Assert-Equal $script:RequestTimeout 120
+            }
+            foreach ($request in @(
+                @{ Uri = 'https://graph.microsoft.com/v1.0/devices'; Resource = 'https://graph.microsoft.com'; Method = 'GET' },
+                @{ Uri = 'https://graph.microsoft.com/v1.0/groups'; Resource = 'https://graph.microsoft.com'; Method = 'POST' },
+                @{ Uri = 'https://graph.microsoft.com/v1.0/security/runHuntingQuery'; Resource = 'https://graph.microsoft.com'; Method = 'GET' },
+                @{ Uri = 'https://graph.microsoft.com/v1.0/security/runHuntingQuery/status'; Resource = 'https://graph.microsoft.com'; Method = 'POST' },
+                @{ Uri = 'https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01'; Resource = 'https://management.azure.com/'; Method = 'POST' },
+                @{ Uri = 'https://synthetic.table.core.windows.net/machines'; Resource = 'https://storage.azure.com/'; Method = 'GET' },
+                @{ Uri = 'https://synthetic.servicebus.windows.net/machines/messages'; Resource = 'https://servicebus.azure.net/'; Method = 'POST' },
+                @{ Uri = 'https://example.invalid/v1.0/security/runHuntingQuery'; Resource = 'https://graph.microsoft.com'; Method = 'POST' }
+            )) {
+                $null = Invoke-CloudRequest @request
+                Assert-Equal $script:RequestTimeout 40
+            }
+        }
         Test-Case 'Cloud request respects Retry-After before retrying a 429' {
             $script:HttpCalls = 0; $script:Slept = 0
             function script:Get-AccessToken { 'synthetic-token' }
@@ -2628,7 +2661,7 @@ try {
             Assert-Equal (@($report.Checks | Where-Object { $_.Status -eq 'Granted' }).Count) 6
             $env:SYNC_ADMIN_UNIT_ID = ''
         }
-        Test-Case 'Dashboard run.ps1 serves health and permissions without strict-mode variable errors' {
+        Test-Case 'Dashboard run.ps1 serves health, permissions, and the snapshot cache script' {
             $claims = @(
                 @{ typ = 'roles'; val = 'Report.Reader' }
                 @{ typ = 'tid'; val = $env:SYNC_TENANT_ID }
@@ -2675,10 +2708,19 @@ try {
                 Params = @{ path = 'permissions' }
                 Query = @{ cursor = ''; refresh = '1'; key = '' }
             } -TriggerMetadata @{}
+            & "$PSScriptRoot\..\report\Dashboard\run.ps1" -Request @{
+                Method = 'GET'
+                Headers = @{ 'X-MS-CLIENT-PRINCIPAL' = $encoded }
+                Params = @{ path = 'snapshot-cache.js' }
+                Query = @{}
+            } -TriggerMetadata @{}
             Remove-Item Function:\global:Push-OutputBinding -ErrorAction SilentlyContinue
-            Assert-Equal $global:OutResponses.Count 2
+            Assert-Equal $global:OutResponses.Count 3
             Assert-Equal $global:OutResponses[0].StatusCode 200
             Assert-Equal $global:OutResponses[1].StatusCode 200
+            Assert-Equal $global:OutResponses[2].StatusCode 200
+            Assert-Equal $global:OutResponses[2].Headers['Cache-Control'] 'no-cache'
+            Assert-Equal $global:OutResponses[2].Body (Get-Content -LiteralPath "$PSScriptRoot\..\report\www\snapshot-cache.js" -Raw)
             $healthBody = ConvertFrom-Json -InputObject $global:OutResponses[0].Body -AsHashtable
             $permBody = ConvertFrom-Json -InputObject $global:OutResponses[1].Body -AsHashtable
             Remove-Variable -Name OutResponses -Scope Global -ErrorAction SilentlyContinue

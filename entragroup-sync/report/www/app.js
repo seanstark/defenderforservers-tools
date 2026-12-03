@@ -4,6 +4,17 @@
   const base = window.location.pathname.startsWith("/api/report") ? "/api/report/" : "/";
   let machines = [];
   let busy = false;
+  let lastSuccessfulRefresh = 0;
+  let pendingForcedRefresh = false;
+  let refreshGeneration = 0;
+  let latestHealth = null;
+  let latestLogsPage = null;
+  let healthTimestamp = "";
+  let logsTimestamp = "";
+  let inventoryTimestamp = "";
+  let hasLiveInventory = false;
+  let completeMachines = [];
+  let logsGeneration = 0;
   let selectedKey = "";
   let historyCursor = "";
   let historyGeneration = 0;
@@ -139,9 +150,7 @@
   const columnById = new Map(columns.map(column => [column.id, column]));
   const preferenceKey = "arc-entra-table-v5";
   const pageSizePreferenceKey = "arc-entra-page-size-v1";
-  const dataCacheKey = "arc-entra-data-cache-v1";
-  const idbDatabaseName = "arc-entra-cache-db";
-  const idbStoreName = "snapshots";
+  const dataCacheKey = "arc-entra-inventory-cache-v2";
   const cacheFreshnessMs = 300000;
   const drillFilterStorageKey = "arc-entra-drill-filter-v1";
   const themePreferenceKey = "arc-entra-theme-v2";
@@ -965,24 +974,7 @@
     render();
   }
   function clearCachedSnapshot() {
-    try {
-      sessionStorage.removeItem(dataCacheKey);
-      localStorage.removeItem(dataCacheKey);
-    } catch {}
-    try {
-      if (typeof indexedDB !== "undefined") {
-        const req = indexedDB.open(idbDatabaseName, 1);
-        req.onsuccess = () => {
-          try {
-            const db = req.result;
-            if (db.objectStoreNames.contains(idbStoreName)) {
-              db.transaction(idbStoreName, "readwrite").objectStore(idbStoreName).delete(dataCacheKey);
-            }
-            db.close();
-          } catch {}
-        };
-      }
-    } catch {}
+    window.reportSnapshotCache.clear(dataCacheKey);
   }
   let syncState = null;
   let syncStatusBusy = false;
@@ -1118,12 +1110,29 @@
     const fullPath = forceRefresh ? `${path}${sep}refresh=1` : path;
     const response = await fetch(base + fullPath, {
       credentials: "same-origin",
-      cache: forceRefresh ? "no-store" : "default",
-      redirect: "error"
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(60000)
     });
     if (response.status === 401 || response.status === 403) {
+      refreshGeneration++;
       clearCachedSnapshot();
       machines = [];
+      completeMachines = [];
+      latestHealth = null;
+      latestLogsPage = null;
+      healthTimestamp = "";
+      logsTimestamp = "";
+      logsGeneration++;
+      logsCursor = "";
+      logsCount = 0;
+      appendFunctionLogs([], true);
+      byId("more-logs").hidden = true;
+      byId("function-logs-status").textContent = "Logs unavailable: access denied.";
+      renderFunctionHealth({});
+      byId("detail").close();
+      byId("error").textContent = "Report access denied. Sign in again and check your Report.Reader role.";
+      byId("error").hidden = false;
       renderSummary();
       render();
     }
@@ -1153,59 +1162,22 @@
     } while (cursor);
     return items;
   }
-  function openSnapshotCacheDb() {
-    return new Promise((resolve, reject) => {
-      if (typeof indexedDB === "undefined") { reject(new Error("IndexedDB unavailable")); return; }
-      const req = indexedDB.open(idbDatabaseName, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(idbStoreName)) {
-          db.createObjectStore(idbStoreName);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
-    });
-  }
-  async function readIdbSnapshot() {
-    try {
-      const db = await openSnapshotCacheDb();
-      return await new Promise(resolve => {
-        const tx = db.transaction(idbStoreName, "readonly");
-        const getReq = tx.objectStore(idbStoreName).get(dataCacheKey);
-        getReq.onsuccess = () => { db.close(); resolve(getReq.result || null); };
-        getReq.onerror = () => { db.close(); resolve(null); };
-      });
-    } catch {
-      return null;
-    }
-  }
-  async function writeIdbSnapshot(record) {
-    try {
-      const db = await openSnapshotCacheDb();
-      await new Promise(resolve => {
-        const tx = db.transaction(idbStoreName, "readwrite");
-        tx.objectStore(idbStoreName).put(record, dataCacheKey);
-        tx.oncomplete = () => { db.close(); resolve(); };
-        tx.onerror = () => { db.close(); resolve(); };
-      });
-    } catch {}
-  }
   function applySnapshot(items, health, logsPage, timestampIso, isCached = false, isPartial = false) {
     machines = Array.isArray(items) ? items : [];
     if (health && typeof health === "object") renderFunctionHealth(health);
     if (logsPage && typeof logsPage === "object") {
+      logsGeneration++;
       logsCursor = typeof logsPage.Cursor === "string" ? logsPage.Cursor : "";
       logsCursors = new Set(logsCursor ? [logsCursor] : []);
       const logItems = Array.isArray(logsPage.Items) ? logsPage.Items : [];
       logsCount = logItems.length;
       appendFunctionLogs(logItems, true);
       byId("more-logs").hidden = !logsCursor;
-      byId("function-logs-error").hidden = true;
-      byId("function-logs-status").textContent = logsCount ? `${logsCount} log entries loaded.` : "No logs recorded yet.";
+      if (!isCached) byId("function-logs-error").hidden = true;
+      byId("function-logs-status").textContent = `${logsCount ? `${logsCount} log entries loaded.` : "No logs recorded yet."} ${isCached ? "Cached" : "Fetched"}: ${time(logsTimestamp)}`;
     }
-    const prefix = isPartial ? `Loading full inventory (${machines.length} loaded so far)` : (isCached ? "Cached snapshot" : "Report refreshed");
-    byId("updated").textContent = `${prefix}: ${time(timestampIso || new Date().toISOString())}`;
+    const prefix = isPartial ? `Loading full inventory (${machines.length} loaded so far)` : (isCached ? "Cached inventory" : "Inventory fetched");
+    byId("updated").textContent = `${prefix}: ${time(timestampIso)}`;
     updateOptions("status", machines.map(m => m.Status), "All statuses");
     updateOptions("os", machines.map(m => m.OS), "All operating systems");
     updateOptions("management-group", machines.map(m => m.ManagementGroup), "All management groups");
@@ -1215,40 +1187,28 @@
     renderSummary();
     render();
   }
-  function loadCachedSnapshot() {
-    try {
-      localStorage.removeItem(dataCacheKey);
-      const raw = sessionStorage.getItem(dataCacheKey);
-      if (!raw) return 0;
-      const cached = JSON.parse(raw);
-      if (!Array.isArray(cached.items)) return 0;
-      applySnapshot(cached.items, cached.health, cached.logsPage, cached.timestamp, true, false);
-      return Number(cached.savedAt) || 0;
-    } catch {
-      return 0;
-    }
-  }
   async function loadCachedSnapshotAsync() {
-    const syncSavedAt = loadCachedSnapshot();
-    if (syncSavedAt > 0) return syncSavedAt;
-    const cached = await readIdbSnapshot();
+    const generation = refreshGeneration;
+    const cached = await window.reportSnapshotCache.read(dataCacheKey);
     if (!cached || !Array.isArray(cached.items)) return 0;
-    if (!machines.length) {
-      applySnapshot(cached.items, cached.health, cached.logsPage, cached.timestamp, true, false);
+    if (hasLiveInventory || generation !== refreshGeneration) return 0;
+    if (!healthTimestamp) {
+      latestHealth = cached.health;
+      healthTimestamp = cached.healthTimestamp || "";
     }
+    if (!logsTimestamp) {
+      latestLogsPage = cached.logsPage;
+      logsTimestamp = cached.logsTimestamp || "";
+    }
+    inventoryTimestamp = cached.timestamp || "";
+    completeMachines = cached.items;
+    applySnapshot(cached.items, latestHealth, latestLogsPage, inventoryTimestamp, true, false);
     return Number(cached.savedAt) || 0;
   }
   function saveCachedSnapshot(items, health, logsPage, timestamp) {
-    const record = { items, health, logsPage, timestamp, savedAt: Date.now() };
-    void writeIdbSnapshot(record);
-    try {
-      localStorage.removeItem(dataCacheKey);
-      if (Array.isArray(items) && items.length <= 1500) {
-        sessionStorage.setItem(dataCacheKey, JSON.stringify(record));
-      } else {
-        sessionStorage.removeItem(dataCacheKey);
-      }
-    } catch {}
+    void window.reportSnapshotCache.write(dataCacheKey, {
+      items, health, logsPage, timestamp, healthTimestamp, logsTimestamp, savedAt: Date.parse(timestamp)
+    });
   }
   function updateOptions(id, values, label) {
     const select = byId(id);
@@ -1601,7 +1561,9 @@
       tab.setAttribute("aria-pressed", String(selected));
     }
   }
-  function selectMachine(machine, trigger) {
+  function selectMachine(machine, trigger, preserveView = false) {
+    const scrollTop = preserveView ? byId("detail").querySelector(".drawer-content").scrollTop : 0;
+    const identityOpen = preserveView && byId("detail").querySelector(".identity-section").open;
     selectedKey = machine.Key;
     historyTrigger = trigger;
     historyCount = 0;
@@ -1676,12 +1638,24 @@
     }
     byId("history").replaceChildren();
     byId("more").hidden = true;
-    byId("detail").querySelector(".identity-section").open = false;
+    byId("detail").querySelector(".identity-section").open = identityOpen;
     if (!byId("detail").open) byId("detail").show();
+    byId("detail").querySelector(".drawer-content").scrollTop = scrollTop;
     for (const row of byId("machines").rows) row.classList.toggle("is-selected", row.dataset.key === selectedKey);
-    void loadHistory();
+    const generation = historyGeneration;
+    void loadHistory(true).then(() => {
+      if (preserveView && generation === historyGeneration && byId("detail").open) {
+        byId("detail").querySelector(".drawer-content").scrollTop = scrollTop;
+      }
+    });
   }
-  async function loadHistory() {
+  function refreshSelectedMachine() {
+    if (!selectedKey || !byId("detail").open) return;
+    const machine = machines.find(item => item.Key === selectedKey);
+    if (machine) selectMachine(machine, historyTrigger, true);
+    else byId("detail").close();
+  }
+  async function loadHistory(forceRefresh = false) {
     if (historyBusy || !selectedKey) return;
     historyBusy = true;
     const generation = historyGeneration;
@@ -1690,7 +1664,7 @@
     byId("history-status").textContent = "Loading history...";
     byId("more").textContent = "Load earlier history";
     try {
-      const page = await get(`history?key=${encodeURIComponent(selectedKey)}${historyCursor ? `&cursor=${encodeURIComponent(historyCursor)}` : ""}`);
+      const page = await get(`history?key=${encodeURIComponent(selectedKey)}${historyCursor ? `&cursor=${encodeURIComponent(historyCursor)}` : ""}`, forceRefresh);
       if (generation !== historyGeneration || !byId("detail").open) return;
       if (!Array.isArray(page.Items) || typeof page.Cursor !== "string") throw new Error("Invalid history response.");
       if (page.Cursor && historyCursors.has(page.Cursor)) throw new Error("History pagination did not advance.");
@@ -1812,7 +1786,7 @@
   }
   function renderFunctionHealth(health) {
     byId("health").textContent = health.LastSuccessfulInventory ?
-      `Last complete inventory: ${time(health.LastSuccessfulInventory)} (${health.MachinesQueued ?? 0} queued; processing may still be in progress)` :
+      `Last complete inventory: ${time(health.LastSuccessfulInventory)} (${health.MachinesQueued ?? 0} queued; processing may still be in progress). Worker snapshot, not a live health probe.` :
       "No successful inventory recorded. Check deployment, permissions, and worker logs.";
     const portalUrl = functionPortalLink(health);
     const portalAnchor = byId("function-portal-link");
@@ -1824,8 +1798,8 @@
       aiAnchor.href = aiInfo.searchUrl;
       aiAnchor.textContent = aiInfo.name ? `Open ${aiInfo.name} Search` : "Open App Insights Transaction Search";
     }
-    const statusValue = health.FunctionAppStatus || (health.LastSuccessfulInventory ? "Running" : "Idle");
-    const healthValue = health.Health || (health.LastSuccessfulInventory ? "Healthy" : "Unknown");
+    const statusValue = health.FunctionAppStatus || "Unknown";
+    const healthValue = health.Health || "Unknown";
     const lastRunTime = health.LastRunTime || health.LastSuccessfulInventory;
     const lastReason = health.LastRunReason || (health.LastSuccessfulInventory ? "Scheduled timer (NCRONTAB schedule)" : "No function runs recorded yet");
     const lastFunction = health.LastRunFunction || (health.LastSuccessfulInventory ? "Inventory" : missing);
@@ -1866,8 +1840,9 @@
     const syncModeSpan = text("span", `${syncMode} (${syncDescription})`, `badge ${syncModeTone}`);
     const groupModeSpan = text("span", `${defaultGroupMode} group (<Prefix>${defaultGroupMode}-<Id>)`, "badge");
     const items = [
-      ["Function App status", statusSpan],
-      ["Function App health", text("span", healthValue, `badge ${healthTone}`)],
+      ["Last reported app status", statusSpan],
+      ["Last reported health", text("span", healthValue, `badge ${healthTone}`)],
+      ["Health report fetched", text("span", time(healthTimestamp))],
       ["Sync mode (SYNC_MODE)", syncModeSpan],
       ["Default group mode", groupModeSpan],
       ["Application Insights", aiSpan],
@@ -2195,10 +2170,12 @@
   async function loadMoreLogs() {
     if (logsBusy || !logsCursor) return;
     logsBusy = true;
+    const generation = logsGeneration;
     byId("more-logs").disabled = true;
     byId("function-logs-error").hidden = true;
     try {
       const page = await get(`logs?cursor=${encodeURIComponent(logsCursor)}`);
+      if (generation !== logsGeneration) return;
       if (!Array.isArray(page.Items) || typeof page.Cursor !== "string") throw new Error("Invalid function logs response.");
       if (page.Cursor && logsCursors.has(page.Cursor)) throw new Error("Function logs pagination did not advance.");
       appendFunctionLogs(page.Items, false);
@@ -2208,6 +2185,7 @@
       byId("more-logs").hidden = !logsCursor;
       byId("function-logs-status").textContent = `${logsCount} log entries loaded.`;
     } catch (error) {
+      if (generation !== logsGeneration) return;
       byId("function-logs-error").textContent = error.message;
       byId("function-logs-error").hidden = false;
     } finally {
@@ -2216,30 +2194,67 @@
     }
   }
   async function refresh(forceRefresh = false) {
-    if (busy) return;
+    if (busy) { pendingForcedRefresh ||= forceRefresh; return; }
     busy = true;
+    const generation = refreshGeneration;
     byId("refresh").disabled = true;
     try {
       const showProgressiveFirstPage = forceRefresh || machines.length === 0;
-      const [items, health, logsPage] = await Promise.all([
-        allMachines(forceRefresh, firstPageItems => {
-          if (showProgressiveFirstPage) {
+      const fetched = promise => promise.then(value => ({ value, timestamp: new Date().toISOString() }));
+      const [inventory, health, logs] = await Promise.allSettled([
+        fetched(allMachines(forceRefresh, firstPageItems => {
+          if (showProgressiveFirstPage && generation === refreshGeneration) {
+            hasLiveInventory = true;
             applySnapshot(firstPageItems, null, null, new Date().toISOString(), false, true);
           }
-        }),
-        get("health", forceRefresh),
-        get("logs", forceRefresh).catch(() => ({ Items: [], Cursor: "" }))
+        })),
+        fetched(get("health", forceRefresh)),
+        fetched(get("logs", forceRefresh).then(page => {
+          if (!Array.isArray(page.Items) || typeof page.Cursor !== "string") throw new Error("Invalid function logs response.");
+          return page;
+        }))
       ]);
-      const nowIso = new Date().toISOString();
-      applySnapshot(items, health, logsPage, nowIso, false, false);
-      saveCachedSnapshot(items, health, logsPage, nowIso);
-      byId("error").hidden = true;
+      if (generation !== refreshGeneration) return;
+      if (inventory.status === "fulfilled") {
+        hasLiveInventory = true;
+        completeMachines = inventory.value.value;
+        inventoryTimestamp = inventory.value.timestamp;
+      }
+      if (health.status === "fulfilled") {
+        latestHealth = health.value.value;
+        healthTimestamp = health.value.timestamp;
+      }
+      if (logs.status === "fulfilled") {
+        latestLogsPage = logs.value.value;
+        logsTimestamp = logs.value.timestamp;
+      }
+      const items = completeMachines;
+      applySnapshot(items, health.status === "fulfilled" ? latestHealth : null,
+        logs.status === "fulfilled" ? latestLogsPage : null, inventoryTimestamp, inventory.status !== "fulfilled");
+      if (logs.status === "rejected") {
+        byId("function-logs-error").textContent = `${logs.reason.message} Logs remain from ${time(logsTimestamp)}; they were not refreshed.`;
+        byId("function-logs-error").hidden = false;
+      }
+      const failures = [["Inventory", inventory], ["Health", health], ["Logs", logs]]
+        .filter(([, result]) => result.status === "rejected")
+        .map(([label, result]) => `${label}: ${result.reason.message}`);
+      byId("error").textContent = failures.join(" ") + (failures.length ? " Failed sections retain their last successful data." : "");
+      byId("error").hidden = failures.length === 0;
+      if (inventory.status === "fulfilled") {
+        saveCachedSnapshot(items, latestHealth, latestLogsPage, inventoryTimestamp);
+      }
+      if (!failures.length) lastSuccessfulRefresh = Date.now();
+      refreshSelectedMachine();
     } catch (error) {
       byId("error").textContent = `${error.message} Displayed results, if any, are from the last successful refresh.`;
       byId("error").hidden = false;
     } finally {
       byId("refresh").disabled = false;
       busy = false;
+      if (pendingForcedRefresh) {
+        pendingForcedRefresh = false;
+        void refresh(true);
+      }
     }
   }
   byId("search")?.addEventListener("input", () => scheduleRender(true));
@@ -2293,7 +2308,7 @@
   byId("refresh").addEventListener("click", () => refresh(true));
   byId("start-sync").addEventListener("click", startInventorySync);
   byId("theme-toggle").addEventListener("click", () => setTheme(currentTheme() === "dark" ? "light" : "dark"));
-  byId("more").addEventListener("click", loadHistory);
+  byId("more").addEventListener("click", () => loadHistory());
   byId("more-logs").addEventListener("click", loadMoreLogs);
   byId("toggle-logs-size")?.addEventListener("click", () => {
     const wrap = byId("logs-table-wrap");
@@ -2417,12 +2432,15 @@
   renderColumnOptions();
   renderHeaders();
   void (async () => {
-    const savedAt = await loadCachedSnapshotAsync();
-    const cachedAgeMs = Date.now() - savedAt;
-    if (cachedAgeMs > cacheFreshnessMs) void refresh(false);
+    void loadCachedSnapshotAsync();
+    void refresh(false);
   })();
   void pollInventorySync();
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) void pollInventorySync(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    void pollInventorySync();
+    if (Date.now() - lastSuccessfulRefresh >= cacheFreshnessMs) void refresh(true);
+  });
   window.setInterval(() => {
     if (!document.hidden) {
       void pollInventorySync().then(() => {
@@ -2435,5 +2453,5 @@
       });
     }
   }, 15000);
-  window.setInterval(() => { if (!document.hidden && byId("hover-popover").hidden) void refresh(false); }, cacheFreshnessMs);
+  window.setInterval(() => { if (!document.hidden) void refresh(false); }, cacheFreshnessMs);
 })();

@@ -79,6 +79,7 @@ try {
         'permissions.js' { @{ File = 'permissions.js'; Type = 'text/javascript; charset=utf-8' } }
         'docs.js' { @{ File = 'docs.js'; Type = 'text/javascript; charset=utf-8' } }
         'theme.js' { @{ File = 'theme.js'; Type = 'text/javascript; charset=utf-8' } }
+        'snapshot-cache.js' { @{ File = 'snapshot-cache.js'; Type = 'text/javascript; charset=utf-8' } }
         'style.css' { @{ File = 'style.css'; Type = 'text/css; charset=utf-8' } }
         default { $null }
     }

@@ -5,9 +5,7 @@
   const missing = "Not available";
   const themePreferenceKey = "arc-entra-theme-v2";
   const pageSizePreferenceKey = "arc-entra-page-size-v1";
-  const dataCacheKey = "arc-entra-data-cache-v1";
-  const idbDatabaseName = "arc-entra-cache-db";
-  const idbStoreName = "snapshots";
+  const dataCacheKey = "arc-entra-uncorrelated-cache-v2";
   const cacheFreshnessMs = 300000;
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
@@ -15,6 +13,13 @@
   let uncorrelatedMachines = [];
   let latestHealth = {};
   let busy = false;
+  let lastSuccessfulRefresh = 0;
+  let pendingForcedRefresh = false;
+  let refreshGeneration = 0;
+  let inventoryTimestamp = "";
+  let healthTimestamp = "";
+  let hasLiveInventory = false;
+  let completeMachines = [];
   let cardFilterKey = "";
   let currentPage = 1;
   let pageSize = 50;
@@ -474,63 +479,7 @@
   }
 
   function clearCachedSnapshot() {
-    try {
-      sessionStorage.removeItem(dataCacheKey);
-      localStorage.removeItem(dataCacheKey);
-    } catch {}
-    try {
-      if (typeof indexedDB !== "undefined") {
-        const req = indexedDB.open(idbDatabaseName, 1);
-        req.onsuccess = () => {
-          try {
-            const db = req.result;
-            if (db.objectStoreNames.contains(idbStoreName)) {
-              db.transaction(idbStoreName, "readwrite").objectStore(idbStoreName).delete(dataCacheKey);
-            }
-            db.close();
-          } catch {}
-        };
-      }
-    } catch {}
-  }
-
-  function openSnapshotCacheDb() {
-    return new Promise((resolve, reject) => {
-      if (typeof indexedDB === "undefined") { reject(new Error("IndexedDB unavailable")); return; }
-      const req = indexedDB.open(idbDatabaseName, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(idbStoreName)) {
-          db.createObjectStore(idbStoreName);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
-    });
-  }
-  async function readIdbSnapshot() {
-    try {
-      const db = await openSnapshotCacheDb();
-      return await new Promise(resolve => {
-        const tx = db.transaction(idbStoreName, "readonly");
-        const getReq = tx.objectStore(idbStoreName).get(dataCacheKey);
-        getReq.onsuccess = () => { db.close(); resolve(getReq.result || null); };
-        getReq.onerror = () => { db.close(); resolve(null); };
-      });
-    } catch {
-      return null;
-    }
-  }
-  async function writeIdbSnapshot(record) {
-    try {
-      const db = await openSnapshotCacheDb();
-      await new Promise(resolve => {
-        const tx = db.transaction(idbStoreName, "readwrite");
-        tx.objectStore(idbStoreName).put(record, dataCacheKey);
-        tx.oncomplete = () => { db.close(); resolve(); };
-        tx.onerror = () => { db.close(); resolve(); };
-      });
-    } catch {}
+    window.reportSnapshotCache.clear(dataCacheKey);
   }
 
   async function get(path, forceRefresh = false) {
@@ -538,13 +487,21 @@
     const fullPath = forceRefresh ? `${path}${sep}refresh=1` : path;
     const response = await fetch(base + fullPath, {
       credentials: "same-origin",
-      cache: forceRefresh ? "no-store" : "default",
-      redirect: "error"
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(60000)
     });
     if (response.status === 401 || response.status === 403) {
+      refreshGeneration++;
       clearCachedSnapshot();
       allInventoryMachines = [];
+      completeMachines = [];
       uncorrelatedMachines = [];
+      latestHealth = {};
+      renderModeBadges(latestHealth);
+      byId("detail").close();
+      byId("error").textContent = "Report access denied. Sign in again and check your Report.Reader role.";
+      byId("error").hidden = false;
       renderSummary();
       render();
     }
@@ -619,8 +576,8 @@
       latestHealth = health;
       renderModeBadges(health);
     }
-    const prefix = isPartial ? `Loading inventory (${uncorrelatedMachines.length} uncorrelated of ${allInventoryMachines.length} loaded)` : (isCached ? "Cached snapshot" : "Report refreshed");
-    byId("updated").textContent = `${prefix}: ${time(timestampIso || new Date().toISOString())}`;
+    const prefix = isPartial ? `Loading inventory (${uncorrelatedMachines.length} uncorrelated of ${allInventoryMachines.length} loaded)` : (isCached ? "Cached inventory" : "Inventory fetched");
+    byId("updated").textContent = `${prefix}: ${time(timestampIso)}; health fetched: ${time(healthTimestamp)}`;
 
     updateOptions("reason-filter", uncorrelatedMachines.map(m => analyzeUncorrelatedDevice(m).categoryLabel), "All uncorrelated reasons");
     updateOptions("cloud-filter", uncorrelatedMachines.map(m => resolveMachineCloudScope(m).CloudType), "All cloud scopes");
@@ -634,46 +591,23 @@
     render();
   }
 
-  function loadCachedSnapshot() {
-    try {
-      localStorage.removeItem(dataCacheKey);
-      const raw = sessionStorage.getItem(dataCacheKey);
-      if (!raw) return 0;
-      const cached = JSON.parse(raw);
-      if (!Array.isArray(cached.items)) return 0;
-      applySnapshot(cached.items, cached.health, cached.timestamp, true, false);
-      return Number(cached.savedAt) || 0;
-    } catch {
-      return 0;
-    }
-  }
-
   async function loadCachedSnapshotAsync() {
-    const syncSavedAt = loadCachedSnapshot();
-    if (syncSavedAt > 0) return syncSavedAt;
-    const cached = await readIdbSnapshot();
+    const generation = refreshGeneration;
+    const cached = await window.reportSnapshotCache.read(dataCacheKey);
     if (!cached || !Array.isArray(cached.items)) return 0;
-    if (!allInventoryMachines.length) {
-      applySnapshot(cached.items, cached.health, cached.timestamp, true, false);
+    if (hasLiveInventory || generation !== refreshGeneration) return 0;
+    completeMachines = cached.items;
+    inventoryTimestamp = cached.timestamp || "";
+    if (!healthTimestamp) {
+      latestHealth = cached.health || {};
+      healthTimestamp = cached.healthTimestamp || "";
     }
+    applySnapshot(cached.items, latestHealth, inventoryTimestamp, true, false);
     return Number(cached.savedAt) || 0;
   }
 
   function saveCachedSnapshot(items, health, timestamp) {
-    void (async () => {
-      const prevIdb = await readIdbSnapshot() || {};
-      await writeIdbSnapshot({ ...prevIdb, items, health, timestamp, savedAt: Date.now() });
-    })();
-    try {
-      localStorage.removeItem(dataCacheKey);
-      if (Array.isArray(items) && items.length <= 1500) {
-        const raw = sessionStorage.getItem(dataCacheKey);
-        const prev = raw ? JSON.parse(raw) : {};
-        sessionStorage.setItem(dataCacheKey, JSON.stringify({ ...prev, items, health, timestamp, savedAt: Date.now() }));
-      } else {
-        sessionStorage.removeItem(dataCacheKey);
-      }
-    } catch {}
+    void window.reportSnapshotCache.write(dataCacheKey, { items, health, timestamp, healthTimestamp, savedAt: Date.parse(timestamp) });
   }
 
   function renderSummary() {
@@ -978,7 +912,8 @@
     return steps;
   }
 
-  function selectMachine(machine, trigger = null) {
+  function selectMachine(machine, trigger = null, preserveView = false) {
+    const scrollTop = preserveView ? byId("detail").querySelector(".drawer-content").scrollTop : 0;
     hideHoverPopover();
     selectedKey = machine.Key;
     historyCursor = "";
@@ -1058,9 +993,21 @@
     byId("history").replaceChildren();
     byId("more").hidden = true;
     if (!byId("detail").open) byId("detail").show();
-    byId("detail").querySelector(".drawer-content").scrollTop = 0;
+    byId("detail").querySelector(".drawer-content").scrollTop = scrollTop;
     for (const row of byId("uncorr-body").rows) row.classList.toggle("is-selected", row.dataset.key === selectedKey);
-    void loadHistory();
+    const generation = historyGeneration;
+    void loadHistory(true).then(() => {
+      if (preserveView && generation === historyGeneration && byId("detail").open) {
+        byId("detail").querySelector(".drawer-content").scrollTop = scrollTop;
+      }
+    });
+  }
+
+  function refreshSelectedMachine() {
+    if (!selectedKey || !byId("detail").open) return;
+    const machine = allInventoryMachines.find(item => item.Key === selectedKey);
+    if (machine) selectMachine(machine, historyTrigger, true);
+    else byId("detail").close();
   }
 
   function classifyTranscriptLine(line) {
@@ -1107,7 +1054,7 @@
     if (!modal.open) modal.showModal();
   }
 
-  async function loadHistory() {
+  async function loadHistory(forceRefresh = false) {
     if (historyBusy || !selectedKey) return;
     historyBusy = true;
     const generation = historyGeneration;
@@ -1115,9 +1062,10 @@
     byId("history-error").hidden = true;
     byId("history-status").textContent = "Loading history...";
     try {
-      const page = await get(`history?key=${encodeURIComponent(selectedKey)}${historyCursor ? `&cursor=${encodeURIComponent(historyCursor)}` : ""}`);
+      const page = await get(`history?key=${encodeURIComponent(selectedKey)}${historyCursor ? `&cursor=${encodeURIComponent(historyCursor)}` : ""}`, forceRefresh);
       if (generation !== historyGeneration || !byId("detail").open) return;
       if (!Array.isArray(page.Items) || typeof page.Cursor !== "string") throw new Error("Invalid history response.");
+      if (page.Cursor && historyCursors.has(page.Cursor)) throw new Error("History pagination did not advance.");
       for (const item of page.Items) {
         const entry = document.createElement("li");
         entry.append(text("strong", `${time(item.Timestamp)} - ${item.Action}`));
@@ -1226,29 +1174,53 @@
   }
 
   async function refresh(forceRefresh = false) {
-    if (busy) return;
+    if (busy) { pendingForcedRefresh ||= forceRefresh; return; }
     busy = true;
+    const generation = refreshGeneration;
     byId("refresh").disabled = true;
     try {
       const showProgressive = forceRefresh || allInventoryMachines.length === 0;
-      const [items, health] = await Promise.all([
-        allMachines(forceRefresh, firstPageItems => {
-          if (showProgressive) {
+      const fetched = promise => promise.then(value => ({ value, timestamp: new Date().toISOString() }));
+      const [inventory, health] = await Promise.allSettled([
+        fetched(allMachines(forceRefresh, firstPageItems => {
+          if (showProgressive && generation === refreshGeneration) {
+            hasLiveInventory = true;
             applySnapshot(firstPageItems, null, new Date().toISOString(), false, true);
           }
-        }),
-        get("health", forceRefresh)
+        })),
+        fetched(get("health", forceRefresh))
       ]);
-      const nowIso = new Date().toISOString();
-      applySnapshot(items, health, nowIso, false, false);
-      saveCachedSnapshot(items, health, nowIso);
-      byId("error").hidden = true;
+      if (generation !== refreshGeneration) return;
+      if (inventory.status === "fulfilled") {
+        completeMachines = inventory.value.value;
+        inventoryTimestamp = inventory.value.timestamp;
+        hasLiveInventory = true;
+      }
+      if (health.status === "fulfilled") {
+        latestHealth = health.value.value;
+        healthTimestamp = health.value.timestamp;
+      }
+      applySnapshot(completeMachines, health.status === "fulfilled" ? latestHealth : null, inventoryTimestamp, inventory.status !== "fulfilled");
+      if (inventory.status === "fulfilled") {
+        saveCachedSnapshot(completeMachines, latestHealth, inventoryTimestamp);
+      }
+      const failures = [["Inventory", inventory], ["Health", health]]
+        .filter(([, result]) => result.status === "rejected")
+        .map(([label, result]) => `${label}: ${result.reason.message}`);
+      if (!failures.length) lastSuccessfulRefresh = Date.now();
+      byId("error").textContent = failures.join(" ") + (failures.length ? " Failed sections retain their last successful data." : "");
+      byId("error").hidden = failures.length === 0;
+      refreshSelectedMachine();
     } catch (error) {
       byId("error").textContent = `${error.message} Displayed results, if any, are from the last successful refresh.`;
       byId("error").hidden = false;
     } finally {
       byId("refresh").disabled = false;
       busy = false;
+      if (pendingForcedRefresh) {
+        pendingForcedRefresh = false;
+        void refresh(true);
+      }
     }
   }
 
@@ -1287,7 +1259,7 @@
   byId("clear-filters")?.addEventListener("click", clearFilters);
   byId("refresh")?.addEventListener("click", () => refresh(true));
   byId("theme-toggle")?.addEventListener("click", () => setTheme(currentTheme() === "dark" ? "light" : "dark"));
-  byId("more")?.addEventListener("click", loadHistory);
+  byId("more")?.addEventListener("click", () => loadHistory());
   byId("close-detail")?.addEventListener("click", () => byId("detail").close());
   byId("detail").addEventListener("close", () => {
     if (byId("detail").open) return;
@@ -1346,9 +1318,11 @@
   updateThemeButton();
   renderHeaders();
   void (async () => {
-    const savedAt = await loadCachedSnapshotAsync();
-    const cachedAgeMs = Date.now() - savedAt;
-    if (cachedAgeMs > cacheFreshnessMs) void refresh(false);
+    void loadCachedSnapshotAsync();
+    void refresh(false);
   })();
-  window.setInterval(() => { if (!document.hidden && byId("hover-popover").hidden) void refresh(false); }, cacheFreshnessMs);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - lastSuccessfulRefresh >= cacheFreshnessMs) void refresh(true);
+  });
+  window.setInterval(() => { if (!document.hidden) void refresh(false); }, cacheFreshnessMs);
 })();

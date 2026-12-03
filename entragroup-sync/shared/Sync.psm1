@@ -1429,6 +1429,9 @@ function Invoke-CloudRequest {
         $Body, [hashtable]$Headers = @{}, [int[]]$AllowStatus = @(),
         [string]$ContentType = 'application/json', [switch]$DisableRetry
     )
+    $requestUri = [uri]$Uri
+    $timeoutSec = if ($Method -eq 'POST' -and $requestUri.Host -eq 'graph.microsoft.com' -and
+        $requestUri.AbsolutePath -eq '/v1.0/security/runHuntingQuery') { 120 } else { 40 }
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         $requestHeaders = @{
             Authorization = "Bearer $(Get-AccessToken $Resource)"
@@ -1436,7 +1439,7 @@ function Invoke-CloudRequest {
         foreach ($key in $Headers.Keys) { $requestHeaders[$key] = $Headers[$key] }
         $parameters = @{
             Uri = $Uri; Method = $Method; Headers = $requestHeaders
-            TimeoutSec = 40; SkipHttpErrorCheck = $true
+            TimeoutSec = $timeoutSec; SkipHttpErrorCheck = $true
         }
         if ($null -ne $Body) {
             $parameters.ContentType = $ContentType
@@ -3016,11 +3019,12 @@ function Get-MdeCandidates {
     $query = @"
 DeviceInfo
 | where Timestamp >= ago(7d)
+| project Timestamp, DeviceId, DeviceName, AadDeviceId, OnboardingStatus, MergedToDeviceId, MergedDeviceIds,
+    SensorHealthState, CloudPlatforms, AzureVmId, AzureResourceId, PublicIP,
+    DeviceManualTags, DeviceDynamicTags, RegistryDeviceTag, MachineGroup
 | summarize arg_max(Timestamp, *) by DeviceId
 | where AzureResourceId =~ ${literal}${vmClause}
-| project Timestamp, DeviceId, DeviceName, AadDeviceId, OnboardingStatus, MergedToDeviceId, MergedDeviceIds,
-    SensorHealthState, CloudPlatforms, AzureVmId, PublicIP,
-    DeviceManualTags, DeviceDynamicTags, RegistryDeviceTag, MachineGroup
+| project-away AzureResourceId
 | take 101
 "@
     Write-SyncTrace 'MDEHunting' "Executing DeviceInfo hunting query for ResourceId=$ResourceId" @{ Query = $query }

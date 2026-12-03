@@ -7,6 +7,10 @@
   let reportData = null;
   let activeTab = "all";
   let statusFilter = "";
+  let busy = false;
+  let pendingForcedRefresh = false;
+  let lastSuccessfulRefresh = 0;
+  const cacheFreshnessMs = 300000;
 
   const time = value => value ? new Date(value).toLocaleString() : "Not observed";
   const text = (tag, value, className) => {
@@ -38,9 +42,19 @@
     const fullPath = forceRefresh ? `${path}${sep}refresh=1` : path;
     const response = await fetch(base + fullPath, {
       credentials: "same-origin",
-      cache: forceRefresh ? "no-store" : "default",
-      redirect: "error"
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(60000)
     });
+    if (response.status === 401 || response.status === 403) {
+      try { sessionStorage.removeItem(permCacheKey); }
+      catch (error) { console.warn("Permissions cache could not be cleared.", error); }
+      reportData = null;
+      for (const id of ["perm-rows", "perm-summary", "perm-identities"]) byId(id).replaceChildren();
+      byId("perm-banner-title").textContent = "Permission checks unavailable";
+      byId("perm-banner-subtitle").textContent = "Sign in again and check your Report.Reader role.";
+      byId("perm-updated").textContent = "Access denied; cached permission checks cleared.";
+    }
     if (!response.ok) throw new Error(`Permissions check request failed (${response.status}).`);
     const result = await response.json();
     if (result.error) throw new Error(result.error);
@@ -140,10 +154,10 @@
       bannerTitle.textContent = `Core permissions verified with ${warningCount} scope warning${warningCount === 1 ? "" : "s"}`;
       bannerSub.textContent = "Review the warning items below (for example, 0 servers returned in scope if Azure Reader has not been assigned on target subscriptions).";
     } else {
-      bannerTitle.textContent = "All required Managed Identity permissions are configured and verified";
+      bannerTitle.textContent = "Last recorded checks verified the required Managed Identity permissions";
       bannerSub.textContent = data.Source === "WorkerLiveCheck" ?
-        "Live Worker Managed Identity probes and Report Managed Identity checks passed." :
-        "Verified from Worker telemetry and live Report Managed Identity checks.";
+        `Worker probes recorded at ${time(data.CheckedAt)}; refreshing this page does not rerun them. Report identity checks run when the API response is generated.` :
+        `Worker telemetry recorded at ${time(data.CheckedAt)}; not a current Worker permission probe. Report identity checks run when the API response is generated.`;
     }
 
     if (data.FunctionAppResourceId && String(data.FunctionAppResourceId).includes("/resourceGroups/")) {
@@ -171,13 +185,14 @@
       groupModeBadge.hidden = false;
     }
     const items = [
-      ["Overall readiness", text("span", missingCount > 0 ? "Action Required" : warningCount > 0 ? "Review Warnings" : "Ready", `badge ${missingCount > 0 ? "bad" : warningCount > 0 ? "attention" : "good"}`)],
+      ["Readiness at last check", text("span", missingCount > 0 ? "Action Required" : warningCount > 0 ? "Review Warnings" : "Ready at last check", `badge ${missingCount > 0 ? "bad" : warningCount > 0 ? "attention" : "good"}`)],
       ["Sync Mode (SYNC_MODE)", text("span", `${syncMode} (${syncDescription})`, `badge ${syncMode === "Enforce" ? "good" : "attention"}`)],
       ["Default Group Mode", text("span", `${defaultGroupMode} group (<Prefix>${defaultGroupMode}-<Id>)`, "badge")],
       ["Worker Managed Identity", text("span", data.WorkerPrincipalId ? `${data.WorkerFunctionName || "worker"} (${data.WorkerPrincipalId})` : (data.WorkerFunctionName || "worker"))],
       ["Report Managed Identity", text("span", data.ReportPrincipalId ? `${data.ReportFunctionName || "report"} (${data.ReportPrincipalId})` : (data.ReportFunctionName || "report"))],
       ["Granted Graph App Roles (JWT)", text("span", rolesList)],
-      ["Validation source", text("span", data.Source === "WorkerLiveCheck" ? "Live Worker + Report probes" : "Worker telemetry + live Report probes")]
+      ["Worker check recorded", text("span", time(data.CheckedAt))],
+      ["Validation source", text("span", data.Source === "WorkerLiveCheck" ? "Saved Worker probes + Report API checks" : "Worker telemetry + Report API checks")]
     ];
     const dl = byId("perm-identities");
     dl.replaceChildren();
@@ -269,21 +284,30 @@ az role assignment create --assignee-object-id $workerPrincipalId --assignee-pri
   }
 
   async function refresh(forceRefresh = false) {
+    if (busy) { pendingForcedRefresh ||= forceRefresh; return; }
+    busy = true;
     byId("perm-refresh").disabled = true;
     byId("perm-error").hidden = true;
     try {
       const data = await get("permissions", forceRefresh);
+      if (!Array.isArray(data.Checks)) throw new Error("Invalid permissions response.");
       reportData = data;
       try {
         sessionStorage.setItem(permCacheKey, JSON.stringify({ data, savedAt: Date.now() }));
-      } catch {}
-      byId("perm-updated").textContent = `Checked: ${time(data.CheckedAt || new Date().toISOString())}`;
+      } catch (error) { console.warn("Permissions cache could not be saved.", error); }
+      lastSuccessfulRefresh = Date.now();
+      byId("perm-updated").textContent = `Report fetched: ${time(lastSuccessfulRefresh)}; worker check recorded: ${time(data.CheckedAt)}`;
       render();
     } catch (err) {
-      byId("perm-error").textContent = err.message;
+      byId("perm-error").textContent = `${err.message} Permission checks have not been refreshed.`;
       byId("perm-error").hidden = false;
     } finally {
       byId("perm-refresh").disabled = false;
+      busy = false;
+      if (pendingForcedRefresh) {
+        pendingForcedRefresh = false;
+        void refresh(true);
+      }
     }
   }
 
@@ -313,18 +337,29 @@ az role assignment create --assignee-object-id $workerPrincipalId --assignee-pri
   selectPermSection("perm-checks-panel");
   byId("perm-refresh").addEventListener("click", () => refresh(true));
   byId("theme-toggle")?.addEventListener("click", () => setTheme(currentTheme() === "dark" ? "light" : "dark"));
+  for (const link of document.querySelectorAll('a[href="/.auth/logout"]')) {
+    link.addEventListener("click", () => {
+      try { sessionStorage.removeItem(permCacheKey); }
+      catch (error) { console.warn("Permissions cache could not be cleared.", error); }
+    });
+  }
 
   updateThemeButton();
   try {
     const cachedRaw = sessionStorage.getItem(permCacheKey);
     if (cachedRaw) {
       const cached = JSON.parse(cachedRaw);
-      if (cached?.data) {
+      const age = Date.now() - Number(cached?.savedAt);
+      if (Array.isArray(cached?.data?.Checks) && age >= 0 && age <= cacheFreshnessMs) {
         reportData = cached.data;
         byId("perm-updated").textContent = `Cached check: ${time(reportData.CheckedAt)}`;
         render();
       }
     }
-  } catch {}
+  } catch (error) { console.warn("Permissions cache could not be read.", error); }
   void refresh(false);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && Date.now() - lastSuccessfulRefresh >= cacheFreshnessMs) void refresh(true);
+  });
+  window.setInterval(() => { if (!document.hidden) void refresh(false); }, cacheFreshnessMs);
 })();

@@ -235,7 +235,7 @@ async function testLiveControls() {
   assert.match(indexHtml, /id="page-last"/);
   assert.match(source, /top=100/);
   assert.match(source, /top=1000/);
-  assert.match(source, /arc-entra-cache-db/);
+  assert.match(indexHtml, /snapshot-cache\.js/);
   const awsHelpers = source.slice(source.indexOf("  function isNativeAzureMachine("), source.indexOf("  function awsIconNode("));
   context.URLSearchParams = URLSearchParams;
   context.Set = Set;
@@ -396,4 +396,350 @@ async function testLiveControls() {
 
   console.log("PASS AWS Account inventory filter, Reports rename, Uncorrelated Devices page, and MDE/Active/Passive/Arc-disconnected report summary.");
 }
-testLiveControls().catch(error => { console.error(error); process.exitCode = 1; });
+async function testReportRefreshRecovery() {
+  for (const file of ["app.js", "coverage.js", "uncorrelated.js"]) {
+    const script = fs.readFileSync(path.join(__dirname, "..", "report", "www", file), "utf8");
+    const listeners = {};
+    const timers = [];
+    const refreshes = [];
+    const document = {
+      hidden: false,
+      addEventListener: (name, callback) => { listeners[name] = callback; }
+    };
+    const scheduling = vm.createContext({
+      document,
+      window: { setInterval: (callback, delay) => timers.push({ callback, delay }) },
+      byId: () => ({ hidden: false }),
+      loadCachedSnapshotAsync: () => new Promise(() => {}),
+      refresh: force => { refreshes.push(force); },
+      pollInventorySync: async () => {},
+      Date
+    });
+    vm.runInContext("let lastSuccessfulRefresh = 0; const cacheFreshnessMs = 300000;", scheduling);
+    const startup = script.slice(script.lastIndexOf("  void (async () => {"), script.lastIndexOf("})();"));
+    vm.runInContext(startup, scheduling);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(refreshes, [false], `${file}: even a fresh browser snapshot must revalidate`);
+    refreshes.length = 0;
+    timers.find(timer => timer.delay === 300000).callback();
+    assert.deepEqual(refreshes, [false], `${file}: open hover cards must not suppress periodic refresh`);
+    refreshes.length = 0;
+    document.hidden = true;
+    listeners.visibilitychange();
+    timers.find(timer => timer.delay === 300000).callback();
+    assert.deepEqual(refreshes, [], `${file}: hidden tabs should not poll inventory`);
+    document.hidden = false;
+    listeners.visibilitychange();
+    assert.deepEqual(refreshes, [true], `${file}: stale tabs bypass server cache when visible`);
+    refreshes.length = 0;
+    vm.runInContext("lastSuccessfulRefresh = Date.now();", scheduling);
+    listeners.visibilitychange();
+    assert.deepEqual(refreshes, [], `${file}: recently refreshed tabs avoid duplicate reloads`);
+
+    const elements = new Map();
+    let fail = true;
+    let writes = 0;
+    const recovery = vm.createContext({
+      byId: id => {
+        if (!elements.has(id)) elements.set(id, { disabled: false, hidden: true, textContent: "" });
+        return elements.get(id);
+      },
+      allMachines: async () => {
+        if (fail) throw new Error("Request timed out");
+        return [{ MachineName: "fresh-server" }];
+      },
+      get: async route => route === "logs" ? { Items: [], Cursor: "" } : {},
+      applySnapshot: () => {},
+      saveCachedSnapshot: () => { writes++; },
+      renderCoverageReport: () => {},
+      refreshSelectedMachine: () => {},
+      time: value => value,
+      Date
+    });
+    vm.runInContext(`let busy = false, pendingForcedRefresh = false, hasLiveInventory = false;
+      let refreshGeneration = 0, lastSuccessfulRefresh = 0;
+      let machines = [], allInventoryMachines = [], completeMachines = [];
+      let latestHealth = {}, latestLogsPage = null;
+      let inventoryTimestamp = "", healthTimestamp = "", logsTimestamp = "";`, recovery);
+    const start = script.indexOf("  async function refresh(");
+    vm.runInContext(script.slice(start, script.indexOf("\n  byId(", start)), recovery);
+    await vm.runInContext("refresh()", recovery);
+    assert.match(elements.get("error").textContent, /Request timed out/);
+    assert.equal(elements.get("error").hidden, false);
+    assert.equal(vm.runInContext("busy", recovery), false);
+    assert.equal(vm.runInContext("lastSuccessfulRefresh", recovery), 0);
+    assert.equal(writes, 0, `${file}: failed requests must not renew snapshot freshness`);
+    fail = false;
+    await vm.runInContext("refresh()", recovery);
+    assert.equal(writes, 1, `${file}: refresh must recover after request failure`);
+    assert.equal(elements.get("error").hidden, true);
+    assert.ok(vm.runInContext("lastSuccessfulRefresh", recovery) > 0);
+
+    const requests = [];
+    const network = vm.createContext({
+      base: "/",
+      AbortSignal,
+      fetch: async (url, options) => {
+        requests.push({ url, options });
+        return { ok: true, status: 200, json: async () => ({ Items: [], Cursor: "" }) };
+      }
+    });
+    const getStart = script.indexOf("  async function get(");
+    vm.runInContext(script.slice(getStart, script.indexOf("  async function allMachines(", getStart)), network);
+    await vm.runInContext('get("data?top=100")', network);
+    await vm.runInContext('get("data?top=100", true)', network);
+    assert.equal(requests[0].options.cache, "no-store", `${file}: bypass browser HTTP cache`);
+    assert.ok(requests[0].options.signal instanceof AbortSignal, `${file}: bound stalled requests`);
+    assert.equal(requests[1].url, "/data?top=100&refresh=1");
+  }
+  console.log("PASS Report revalidation, hover-safe polling, stale-tab recovery, bounded requests, and retry after failure.");
+}
+function scriptFunction(file, name) {
+  const script = fs.readFileSync(path.join(__dirname, "..", "report", "www", file), "utf8");
+  const start = script.search(new RegExp(`  (?:async )?function ${name}\\(`));
+  assert.ok(start >= 0, `${file}: ${name} exists`);
+  return script.slice(start).match(/^[\s\S]*?\n  }(?=\r?\n)/)[0];
+}
+function refreshHarness(file, overrides = {}) {
+  const elements = new Map(), applied = [], saved = [];
+  const ctx = vm.createContext({
+    Date,
+    byId: id => {
+      if (!elements.has(id)) elements.set(id, { hidden: true, textContent: "", disabled: false });
+      return elements.get(id);
+    },
+    allMachines: async () => [{ Key: "device", MachineName: "fresh-server" }],
+    get: async route => route === "logs" ? { Items: [{ RunId: "new-log" }], Cursor: "" } : { Health: "Healthy" },
+    applySnapshot: (...args) => applied.push(args),
+    saveCachedSnapshot: (...args) => saved.push(args),
+    renderCoverageReport: () => {},
+    refreshSelectedMachine: () => {},
+    time: value => value || "Not observed",
+    sessionStorage: { setItem: () => {} },
+    render: () => {},
+    console,
+    ...overrides
+  });
+  vm.runInContext(`let busy = false, pendingForcedRefresh = false, hasLiveInventory = false;
+    let refreshGeneration = 0, lastSuccessfulRefresh = 0;
+    let machines = [], allInventoryMachines = [], completeMachines = [{Key:"device",MachineName:"old-server"}];
+    let latestHealth = {Health:"Old"}, latestLogsPage = {Items:[{RunId:"old-log"}],Cursor:""};
+    let inventoryTimestamp = "2026-12-01T00:00:00Z", healthTimestamp = "old-health", logsTimestamp = "old-logs";
+    let reportData=null;const permCacheKey="test-permissions";`, ctx);
+  vm.runInContext(scriptFunction(file, "refresh"), ctx);
+  return { ctx, elements, applied, saved };
+}
+async function testIndependentRefreshes() {
+  for (const file of ["app.js", "coverage.js", "uncorrelated.js"]) {
+    const h = refreshHarness(file, { get: async route => {
+      if (route === "health") throw new Error("health unavailable");
+      return { Items: [], Cursor: "" };
+    } });
+    await vm.runInContext("refresh()", h.ctx);
+    const items = file === "coverage.js" ? vm.runInContext("machines", h.ctx) : h.applied.at(-1)[0];
+    assert.equal(items[0].MachineName, "fresh-server", `${file}: health failure must not discard inventory`);
+    assert.match(h.elements.get("error").textContent, /Health: health unavailable/);
+    assert.equal(vm.runInContext("healthTimestamp", h.ctx), "old-health");
+    assert.equal(h.saved.length, 1);
+  }
+  const logs = refreshHarness("app.js", { get: async route => {
+    if (route === "logs") throw new Error("logs unavailable");
+    return {};
+  } });
+  await vm.runInContext("refresh()", logs.ctx);
+  assert.equal(logs.applied.at(-1)[2], null, "failed logs must not clear the visible log list");
+  assert.equal(logs.saved[0][2].Items[0].RunId, "old-log");
+  assert.equal(vm.runInContext("logsTimestamp", logs.ctx), "old-logs");
+  assert.equal(logs.elements.get("function-logs-error").hidden, false);
+  assert.match(logs.elements.get("error").textContent, /Logs: logs unavailable/);
+
+  for (const file of ["app.js", "uncorrelated.js"]) {
+    let release, calls = 0;
+    const pending = new Promise(resolve => { release = resolve; });
+    const h = refreshHarness(file, {
+      allMachines: async (force, onFirstPage) => {
+        calls++;
+        if (calls === 1) {
+          await pending;
+          onFirstPage([{ MachineName: "old-partial" }]);
+          throw new Error("second inventory page failed");
+        }
+        return [{ MachineName: "new-complete" }];
+      },
+      get: async route => {
+        if (route === "health" && calls === 1) throw new Error("health unavailable");
+        return { Items: [], Cursor: "" };
+      }
+    });
+    const first = vm.runInContext("refresh(true)", h.ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    await vm.runInContext("refresh(true)", h.ctx);
+    assert.equal(calls, 1, `${file}: do not release busy while inventory is still running`);
+    release();
+    await first;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 2, `${file}: forced refresh is queued, not dropped`);
+    assert.equal(h.applied.at(-1)[0][0].MachineName, "new-complete");
+    assert.equal(h.saved.at(-1)[0][0].MachineName, "new-complete");
+    assert.ok(!h.saved.some(args => args[0][0]?.MachineName === "old-partial"), "never cache an incomplete page");
+  }
+  console.log("PASS Independent section failures, honest log freshness, complete-snapshot recovery, and queued refresh race.");
+}
+async function testSnapshotIsolationAndLateReads() {
+  const records = new Map();
+  for (const file of ["app.js", "coverage.js", "uncorrelated.js"]) {
+    const script = fs.readFileSync(path.join(__dirname, "..", "report", "www", file), "utf8");
+    const ctx = vm.createContext({
+      Date,
+      window: { reportSnapshotCache: {
+        write: (key, record) => records.set(key, record),
+        read: async () => ({ items: [{ MachineName: "stale" }], savedAt: 1 })
+      } },
+      applySnapshot: () => { throw new Error("Late cache read overwrote live inventory"); },
+      renderCoverageReport: () => { throw new Error("Late cache read overwrote live inventory"); }
+    });
+    vm.runInContext(script.match(/  const dataCacheKey = .*;/)[0] + `
+      let healthTimestamp="old-health", logsTimestamp="old-logs";
+      let refreshGeneration=0, hasLiveInventory=true;
+    `, ctx);
+    vm.runInContext(scriptFunction(file, "saveCachedSnapshot"), ctx);
+    vm.runInContext(file === "app.js" ?
+      'saveCachedSnapshot([],{}, {Items:[{RunId:"old-log"}],Cursor:""}, "2026-12-03T15:00:00Z")' :
+      'saveCachedSnapshot([],{}, "2026-12-03T15:00:00Z")', ctx);
+    vm.runInContext(scriptFunction(file, "loadCachedSnapshotAsync"), ctx);
+    await vm.runInContext("loadCachedSnapshotAsync()", ctx);
+  }
+  assert.equal(records.size, 3, "pages must not rewrite one another's inventory/log snapshots");
+  const inventory = records.get("arc-entra-inventory-cache-v2");
+  assert.equal(inventory.logsPage.Items[0].RunId, "old-log");
+  assert.equal(inventory.logsTimestamp, "old-logs", "new inventory must not renew old log freshness");
+  assert.equal(records.get("arc-entra-coverage-cache-v2").logsPage, undefined);
+  assert.equal(records.get("arc-entra-uncorrelated-cache-v2").logsPage, undefined);
+  console.log("PASS Snapshot isolation, per-section timestamps, and late cache reads after a live empty inventory.");
+}
+async function testBoundedSnapshotCache() {
+  const cacheSource = fs.readFileSync(path.join(__dirname, "..", "report", "www", "snapshot-cache.js"), "utf8");
+  for (const failure of ["timeout", "blocked", "abort"]) {
+    const timers = [], warnings = [], request = {}, getRequest = {};
+    let closed = 0;
+    const tx = { objectStore: () => ({ get: () => getRequest }), abort: () => {} };
+    const db = { transaction: () => tx, close: () => { closed++; } };
+    const ctx = vm.createContext({
+      window: {}, indexedDB: { open: () => request },
+      sessionStorage: { getItem: () => JSON.stringify({ items: [], savedAt: 1 }) },
+      setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; },
+      clearTimeout: () => {},
+      console: { warn: (...args) => warnings.push(args) }
+    });
+    vm.runInContext(cacheSource, ctx);
+    const read = ctx.window.reportSnapshotCache.read("test");
+    if (failure === "timeout") {
+      assert.equal(timers[0].delay, 1500);
+      timers[0].callback();
+      request.result = db;
+      request.onsuccess();
+      assert.equal(closed, 1, "late open must close its connection after timeout");
+    } else if (failure === "blocked") request.onblocked();
+    else {
+      request.result = db;
+      request.onsuccess();
+      tx.onabort();
+    }
+    assert.equal((await read).savedAt, 1, `${failure}: recover using session data`);
+    assert.ok(warnings.length, `${failure}: cache failure must be logged`);
+  }
+  const request = {}, getRequest = {};
+  const tx = { objectStore: () => ({ get: () => getRequest }) };
+  const ctx = vm.createContext({
+    window: {}, indexedDB: { open: () => request },
+    sessionStorage: { getItem: () => JSON.stringify({ items: ["old"], savedAt: 1 }) },
+    setTimeout, clearTimeout, console
+  });
+  vm.runInContext(cacheSource, ctx);
+  const read = ctx.window.reportSnapshotCache.read("test");
+  request.result = { transaction: () => tx, close: () => {} };
+  request.onsuccess();
+  getRequest.onsuccess({ target: { result: { items: ["new"], savedAt: 2 } } });
+  tx.oncomplete();
+  assert.equal((await read).items[0], "new", "choose the newer IndexedDB snapshot over an older session copy");
+  let session = JSON.stringify({ items: ["new"], savedAt: 2 });
+  const writes = vm.createContext({
+    window: {}, setTimeout, clearTimeout, console: { warn: () => {} },
+    sessionStorage: { getItem: () => session, setItem: (key, value) => { session = value; } }
+  });
+  vm.runInContext(cacheSource, writes);
+  await writes.window.reportSnapshotCache.write("test", { items: ["old"], savedAt: 1 });
+  assert.equal(JSON.parse(session).items[0], "new", "late older writes must not replace a newer session snapshot");
+  console.log("PASS Bounded/blocked/aborted IndexedDB recovery, late connection cleanup, and newest snapshot selection.");
+}
+async function testDetailsAndPermissionsRecovery() {
+  for (const file of ["app.js", "uncorrelated.js"]) {
+    const selected = [], detail = { open: true, close: () => { detail.open = false; } };
+    const ctx = vm.createContext({ byId: () => detail, selectMachine: (...args) => selected.push(args) });
+    vm.runInContext(`let selectedKey="device", historyTrigger=null;
+      let machines=[{Key:"device",Status:"Verified"}], allInventoryMachines=machines;`, ctx);
+    vm.runInContext(scriptFunction(file, "refreshSelectedMachine"), ctx);
+    vm.runInContext("refreshSelectedMachine()", ctx);
+    assert.equal(selected[0][0].Status, "Verified");
+    assert.equal(selected[0][2], true, "preserve the open pane's view during refresh");
+    vm.runInContext('selectedKey="removed";refreshSelectedMachine()', ctx);
+    assert.equal(detail.open, false, "close a pane for a removed device instead of displaying stale details");
+  }
+  let fail = true;
+  const h = refreshHarness("permissions.js", { get: async () => {
+    if (fail) throw new Error("Request timed out");
+    return { Checks: [], CheckedAt: "old-worker-check" };
+  } });
+  await vm.runInContext("refresh()", h.ctx);
+  assert.equal(h.elements.get("perm-error").hidden, false);
+  assert.equal(vm.runInContext("busy", h.ctx), false);
+  fail = false;
+  await vm.runInContext("refresh()", h.ctx);
+  assert.equal(h.elements.get("perm-error").hidden, true);
+  assert.match(h.elements.get("perm-updated").textContent, /worker check recorded: old-worker-check/);
+  assert.ok(vm.runInContext("lastSuccessfulRefresh", h.ctx) > 0);
+
+  const script = fs.readFileSync(path.join(__dirname, "..", "report", "www", "permissions.js"), "utf8");
+  for (const [age, expectedRenders] of [[60000, 1], [172800000, 0]]) {
+    let rendered = 0;
+    const boot = vm.createContext({
+      Date, console, updateThemeButton: () => {}, byId: () => ({}), time: value => value,
+      sessionStorage: { getItem: () => JSON.stringify({ data: { Checks: [], CheckedAt: "worker-check" }, savedAt: Date.now() - age }) },
+      render: () => { rendered++; }
+    });
+    vm.runInContext('let reportData=null;const permCacheKey="test",cacheFreshnessMs=300000;' +
+      script.slice(script.lastIndexOf("  updateThemeButton();"), script.lastIndexOf("  void refresh(false);")), boot);
+    assert.equal(rendered, expectedRenders, "do not restore days-old permissions as a current browser snapshot");
+  }
+  const listeners = {}, timers = [], refreshes = [];
+  const document = { hidden: false, addEventListener: (name, callback) => { listeners[name] = callback; } };
+  const ctx = vm.createContext({
+    document, window: { setInterval: cb => timers.push(cb) },
+    refresh: force => refreshes.push(force), Date
+  });
+  vm.runInContext('let lastSuccessfulRefresh=0;const cacheFreshnessMs=300000;' +
+    script.slice(script.lastIndexOf('  document.addEventListener("visibilitychange"'), script.lastIndexOf("})();")), ctx);
+  timers[0]();
+  listeners.visibilitychange();
+  assert.deepEqual(refreshes, [false, true]);
+  document.hidden = true;
+  timers[0]();
+  listeners.visibilitychange();
+  assert.deepEqual(refreshes, [false, true], "hidden permissions tabs do not poll");
+  const requests = [];
+  const network = vm.createContext({
+    base: "/", AbortSignal,
+    fetch: async (url, options) => {
+      requests.push(options);
+      return { ok: true, status: 200, json: async () => ({ Checks: [] }) };
+    }
+  });
+  vm.runInContext(scriptFunction("permissions.js", "get"), network);
+  await vm.runInContext('get("permissions")', network);
+  assert.equal(requests[0].cache, "no-store");
+  assert.ok(requests[0].signal instanceof AbortSignal);
+  console.log("PASS Open-pane updates/removal and bounded, periodic, visible-tab permissions recovery with honest worker timestamps.");
+}
+testLiveControls().then(testReportRefreshRecovery).then(testIndependentRefreshes)
+  .then(testSnapshotIsolationAndLateReads).then(testBoundedSnapshotCache).then(testDetailsAndPermissionsRecovery)
+  .catch(error => { console.error(error); process.exitCode = 1; });
